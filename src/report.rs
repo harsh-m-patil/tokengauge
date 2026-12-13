@@ -31,7 +31,7 @@ impl<'a> Report<'a> {
     ) -> Self {
         let hourly = days == 1;
         let count = if hourly { 24 } else { days };
-        // T3 reports 24 complete one-hour buckets ending at the last full minute.
+        // Show 24 complete one-hour buckets ending at the last full minute.
         let until = now
             - Duration::seconds(i64::from(now.second()))
             - Duration::nanoseconds(i64::from(now.nanosecond()));

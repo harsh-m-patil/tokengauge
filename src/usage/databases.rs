@@ -8,8 +8,36 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+pub(super) fn go_key(path: &Path) -> Option<String> {
+    let db = open(path).ok()?;
+    for id in ["opencode-go", "opencode"] {
+        let Ok(raw) = db.query_row(
+            "SELECT value FROM credential WHERE integration_id=? AND active IS NOT 0
+             ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+            [id],
+            |row| row.get::<_, String>(0),
+        ) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let server = &value["metadata"]["server"];
+        if value["type"] == "key"
+            && (server.is_null()
+                || server
+                    .as_str()
+                    .is_some_and(|s| s.trim_end_matches('/') == "https://opencode.ai/console"))
+            && let Some(key) = value["key"].as_str().filter(|key| !key.trim().is_empty())
+        {
+            return Some(key.trim().into());
+        }
+    }
+    None
+}
+
 impl Reader {
-    pub(super) fn databases(&mut self, home: &Path, dir: &Path) {
+    pub(super) fn databases(&mut self, home: &Path) {
         let data = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/share"));
@@ -32,14 +60,11 @@ impl Reader {
                     .push("Could not read an OpenCode usage database.".into());
             }
         }
-        let mut profiles = vec![
+        let profiles = [
             home.join(".gemini/antigravity"),
             home.join(".gemini/antigravity-cli"),
             home.join(".gemini/antigravity-acp"),
         ];
-        for instance in entries(&dir.join("providers/antigravity")) {
-            profiles.extend(entries(&instance));
-        }
         for profile in profiles {
             for file in entries(&profile.join("conversations"))
                 .filter(|p| p.extension().is_some_and(|ext| ext == "db"))
@@ -319,6 +344,29 @@ mod tests {
         ));
         let db = Connection::open(&path).unwrap();
         (path, db)
+    }
+
+    #[test]
+    fn go_skips_self_hosted_and_inactive_connections() {
+        let (path, db) = fixture("go");
+        db.execute_batch("CREATE TABLE credential(id,integration_id,active,time_created,value)")
+            .unwrap();
+        let insert = |active, server: &str| {
+            let value = json!({"type":"key","key":"fixture","metadata":{"server":server}});
+            db.execute(
+                "INSERT INTO credential VALUES(1,'opencode-go',?,1,?)",
+                params![active, value.to_string()],
+            )
+            .unwrap();
+        };
+        insert(0, "https://opencode.ai/console");
+        insert(1, "https://other.example/console");
+        assert!(go_key(&path).is_none());
+        db.execute("DELETE FROM credential", []).unwrap();
+        insert(1, "https://opencode.ai/console/");
+        assert_eq!(go_key(&path).as_deref(), Some("fixture"));
+        drop(db);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

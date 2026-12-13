@@ -30,19 +30,24 @@ struct State {
     by_time: bool,
     detail: Option<String>,
     hover: Option<usize>,
-    latest: Latest<Data>,
+    local: Latest<(Data, Option<usage::Accounts>)>,
+    accounts: Latest<Data>,
     loading: bool,
 }
+fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
+        .join("tokengauge")
+}
+
 impl State {
     fn new() -> Self {
         let headless = std::env::args_os().any(|arg| arg == "--snap" || arg == "--script");
         let settings = if headless {
             None
         } else {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
-                .map(|dir| dir.join("tokengauge/preferences.json"))
+            Some(config_dir().join("preferences.json"))
         };
         let prefs = settings
             .as_ref()
@@ -67,7 +72,8 @@ impl State {
             by_time: false,
             detail: None,
             hover: None,
-            latest: Latest::default(),
+            local: Latest::default(),
+            accounts: Latest::default(),
             loading: false,
         }
     }
@@ -83,7 +89,7 @@ impl State {
     fn refresh(&mut self) {
         if !self.loading {
             self.loading = true;
-            self.latest.request((), |_| usage::load());
+            self.local.request((), |_| usage::load_local());
         }
     }
     fn value(&self, t: &Totals) -> f64 {
@@ -285,18 +291,26 @@ fn main() {
     spec.min_size = Some((800., 510.));
     spec.setup = Some(|s, w| {
         s.logos = logos::Logos::load(&rune::ImageCache::new(w.clone()));
-        s.latest.set_waker(w);
-        if s.settings.is_some() || (s.data.records.is_empty() && s.data.limits.is_none()) {
+        s.local.set_waker(w.clone());
+        s.accounts.set_waker(w);
+        if s.settings.is_some() {
             s.refresh();
         }
     });
     spec.poll = Some(|s, _, _| {
-        let Some(data) = s.latest.take() else {
+        if let Some((data, accounts)) = s.local.take() {
+            s.data = data;
+            s.loading = accounts.is_some();
+            if let Some(accounts) = accounts {
+                s.accounts.request((), move |_| accounts.load());
+            }
+        } else if let Some(data) = s.accounts.take() {
+            s.data.merge(data);
+            s.loading = false;
+        } else {
             return false;
-        };
-        s.data = data;
+        }
         s.now = Local::now();
-        s.loading = false;
         true
     });
     rune::run(spec);
@@ -686,7 +700,7 @@ fn limits(s: &State) -> El {
             .center_y()
             .child(label("Usage limits", 24., 650., FG))
             .child(space())
-            .child(small("Last recorded on this device")),
+            .child(small("Latest provider readings")),
     );
     if s.data.quotas.is_empty() {
         return pane.child(
@@ -695,9 +709,7 @@ fn limits(s: &State) -> El {
                 .h(180.)
                 .center()
                 .child(heading("No limits recorded"))
-                .child(small(
-                    "Refresh after using T3 Code or Codex on this device.",
-                )),
+                .child(small("Sign in to a supported provider and refresh.")),
         );
     }
     for (key, q) in &s.data.quotas {
@@ -709,9 +721,6 @@ fn limits(s: &State) -> El {
             .child(heading(provider_name(key)));
         if !q.plan.is_empty() {
             header = header.child(small(&q.plan));
-        }
-        if let Some(credits) = &q.reset_credits {
-            header = header.child(small(format!("{} reset credits", credits.available_count)));
         }
         let mut card = panel()
             .w_full()
@@ -760,9 +769,6 @@ fn limits(s: &State) -> El {
                     .child(cell(small(format!("{:.1}% used", w.used_percent)), 82.))
                     .child(cell(small(reset), 162.)),
             );
-        }
-        if let Some(reason) = &q.unavailable {
-            card = card.child(small(&reason.message).w_full().wrap());
         }
         pane = pane.child(card);
     }
@@ -892,7 +898,7 @@ fn overview(s: &State, width: f32) -> El {
     page = page.child(token_totals(&r.total));
     if r.total.unpriced > 0 {
         page = page.child(small(format!(
-            "API estimate excludes {} unpriced records.",
+            "API estimate excludes {} unpriced records. Set TOKENGAUGE_RATES to a LiteLLM price file.",
             r.total.unpriced
         )));
     }
@@ -948,7 +954,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         el().key("loading")
             .h(180.)
             .center()
-            .child(body("Reading local usage…"))
+            .child(body("Reading usage…"))
     } else if s.prefs.metric == Metric::Limits {
         limits(s)
     } else {

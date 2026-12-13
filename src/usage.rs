@@ -1,5 +1,7 @@
+mod cursor;
 mod databases;
 mod limits;
+mod rates;
 use chrono::{DateTime, Local};
 use serde_json::Value;
 use std::{collections::HashSet, fs, path::Path};
@@ -134,7 +136,6 @@ impl Totals {
 pub struct Data {
     pub quotas: std::collections::BTreeMap<String, limits::Snapshot>,
     pub records: Vec<Record>,
-    pub limits: Option<(DateTime<Local>, Value)>,
     pub warnings: Vec<String>,
 }
 
@@ -153,89 +154,7 @@ fn strip_effort(model: &str) -> &str {
     }
 }
 
-fn cursor_rate_model(model: &str) -> String {
-    let name = model.strip_prefix("cursor-").unwrap_or(model);
-    let name = strip_effort(name.strip_suffix("-fast").unwrap_or(name));
-    let name = name.strip_suffix("-thinking").unwrap_or(name);
-    if name.starts_with("grok-") {
-        format!("xai/{name}")
-    } else {
-        name.to_string()
-    }
-}
-
 impl Reader {
-    fn cached(&mut self, cache: &Value, cursor: bool) {
-        let (files, models, sessions) = if cursor {
-            (&cache["accounts"], &cache["strings"], &cache["strings"])
-        } else {
-            (&cache["files"], &cache["models"], &cache["sessions"])
-        };
-        for file in files.as_object().into_iter().flat_map(|m| m.values()) {
-            let provider = if cursor {
-                "cursor"
-            } else {
-                file["p"].as_str().unwrap_or("unknown")
-            };
-            let rows = if cursor { ["records", ""] } else { ["r", "t"] };
-            for r in rows.iter().filter_map(|k| file[*k].as_array()).flatten() {
-                let Some(at) = r[0].as_i64().and_then(DateTime::from_timestamp_millis) else {
-                    continue;
-                };
-                let Some(model) = r[1].as_u64().and_then(|n| models[n as usize].as_str()) else {
-                    continue;
-                };
-                let Some(session) = r[2].as_u64().and_then(|n| sessions[n as usize].as_str())
-                else {
-                    continue;
-                };
-                // Cursor's compact tuple skips reasoning, so reported cost occupies slot 7.
-                let (reported, speed) = if cursor {
-                    (7, 0)
-                } else {
-                    (9, number(&r[10]).min(2) as usize)
-                };
-                if let Some(k) = r[8].as_str()
-                    && !self.seen.insert(k.to_string())
-                {
-                    continue;
-                }
-                let cursor_model = cursor.then(|| cursor_rate_model(model));
-                let rate_model = cursor_model
-                    .as_deref()
-                    .or_else(|| r[11].as_u64().and_then(|n| models[n as usize].as_str()))
-                    .unwrap_or(model);
-                let mut usage = Totals {
-                    input: number(&r[3]),
-                    read: number(&r[4]),
-                    write: number(&r[5]),
-                    output: number(&r[6]),
-                    reasoning: if cursor { 0 } else { number(&r[7]) },
-                    requests: number(&r[14]).max(1),
-                    ..Default::default()
-                };
-                let rate = self.rate(rate_model);
-                usage.price(
-                    if rate.is_null() {
-                        self.rate(model)
-                    } else {
-                        rate
-                    },
-                    r[reported].as_f64(),
-                    speed,
-                    number(&r[13]),
-                );
-                self.data.records.push(Record {
-                    at: at.with_timezone(&Local),
-                    provider: provider.into(),
-                    model: model.into(),
-                    session: session.into(),
-                    usage,
-                });
-            }
-        }
-    }
-
     fn index_rates(&mut self) {
         // Prefer first-party prices. A bare alias is safe only if equally ranked suppliers agree.
         let Some(table) = self.rates.as_object() else {
@@ -295,69 +214,76 @@ impl Reader {
     }
 }
 
+fn env_value(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub struct Accounts {
+    home: PathBuf,
+    client: ureq::Agent,
+    reader: Reader,
+}
+
+impl Data {
+    pub fn merge(&mut self, mut source: Data) {
+        self.records.append(&mut source.records);
+        self.quotas.append(&mut source.quotas);
+        self.warnings.append(&mut source.warnings);
+    }
+}
+
+impl Accounts {
+    pub fn load(self) -> Data {
+        std::thread::scope(|scope| {
+            let limits = scope.spawn(|| limits::read(&self.client, &self.home));
+            let mut data = cursor::read(&self.client, &self.home, &self.reader);
+            data.merge(limits.join().unwrap());
+            data
+        })
+    }
+}
+
 pub fn load() -> Data {
+    let (mut data, accounts) = load_local();
+    if let Some(accounts) = accounts {
+        data.merge(accounts.load());
+    }
+    data
+}
+
+pub fn load_local() -> (Data, Option<Accounts>) {
     let home = std::env::home_dir().unwrap_or_default();
-    let dir = std::env::var_os("T3_USERDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(".t3/userdata"));
     let codex = std::env::var_os("CODEX_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
     let mut reader = Reader::default();
-    let rates_path = std::env::var_os("TOKENGAUGE_RATES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dir.join("usage-model-rates.json"));
-    if rates_path.exists() {
-        match json(&rates_path) {
-            Ok(mut rates) if rates.is_object() => {
-                reader.rates = if rates["document"].is_object() {
-                    rates["document"].take()
-                } else {
-                    rates
-                };
-            }
-            _ => reader
-                .data
-                .warnings
-                .push("Could not read the model price table.".into()),
-        }
-    }
+    let client = (env_value("TOKENGAUGE_OFFLINE").as_deref() != Some("1")).then(|| {
+        ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .build()
+            .new_agent()
+    });
+    reader.rates = rates::load(&home, client.as_ref(), &mut reader.data.warnings);
     reader.index_rates();
-    let mut cache = Value::Null;
-    for version in [18, 17] {
-        let path = dir.join(format!("usage-scan-cache-v{version}.json"));
-        if !path.exists() {
-            continue;
-        }
-        match json(&path) {
-            Ok(v) if v["version"] == version && v["files"].is_object() => {
-                cache = v;
-                break;
-            }
-            _ => reader
-                .data
-                .warnings
-                .push(format!("Could not read usage cache v{version}.")),
-        }
-    }
-    reader.cached(&cache, false);
-    let cursor = dir.join("usage-cursor-account-cache-v2.json");
-    if cursor.exists() {
-        match json(&cursor) {
-            Ok(v) if v["version"] == 2 => reader.cached(&v, true),
-            _ => reader
-                .data
-                .warnings
-                .push("Could not read Cursor usage.".into()),
-        }
-    }
-    reader.databases(&home, &dir);
-    reader.transcripts(&codex.join("sessions"), &cache, false);
-    reader.transcripts(&home.join(".claude/projects"), &cache, true);
-    if let Some(parent) = dir.parent() {
-        reader.data.load_limits(&parent.join("caches"));
-    }
-    reader.data
+    reader.databases(&home);
+    reader.transcripts(&codex.join("sessions"), Source::Codex);
+    reader.transcripts(&home.join(".claude/projects"), Source::Claude);
+    reader.transcripts(&home.join(".pi/agent/sessions"), Source::Pi);
+    let local = std::mem::take(&mut reader.data);
+    reader.seen = HashSet::new();
+    (
+        local,
+        client.map(|client| Accounts {
+            home,
+            client,
+            reader,
+        }),
+    )
 }
 
 use std::{
@@ -365,7 +291,7 @@ use std::{
     path::PathBuf,
 };
 
-fn gather(root: &Path, files: &mut Vec<(std::time::SystemTime, PathBuf, u64)>) {
+fn gather(root: &Path, files: &mut Vec<(std::time::SystemTime, PathBuf)>) {
     let Ok(dir) = root.read_dir() else { return };
     for item in dir.flatten() {
         let Ok(meta) = item.metadata() else { continue };
@@ -375,23 +301,65 @@ fn gather(root: &Path, files: &mut Vec<(std::time::SystemTime, PathBuf, u64)>) {
             files.push((
                 meta.modified().unwrap_or(std::time::UNIX_EPOCH),
                 item.path(),
-                meta.len(),
             ));
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Codex,
+    Claude,
+    Pi,
+}
+
 impl Reader {
-    fn transcripts(&mut self, root: &Path, cache: &Value, claude: bool) {
+    fn pi_message(&mut self, v: &Value, session: &str) {
+        let msg = &v["message"];
+        if msg["role"] != "assistant" {
+            return;
+        }
+        let Some(at) = v["timestamp"]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        else {
+            return;
+        };
+        let u = &msg["usage"];
+        let mut usage = Totals {
+            input: number(&u["input"]),
+            read: number(&u["cacheRead"]),
+            write: number(&u["cacheWrite"]),
+            output: number(&u["output"]),
+            reasoning: number(&u["reasoning"]),
+            requests: 1,
+            ..Default::default()
+        };
+        if usage.tokens() == 0 {
+            return;
+        }
+        if let Some(id) = msg["responseId"].as_str().filter(|id| !id.is_empty())
+            && !self.seen.insert(format!("pi:{id}"))
+        {
+            return;
+        }
+        let model = msg["model"].as_str().unwrap_or("Unknown");
+        usage.price(self.rate(model), u["cost"]["total"].as_f64(), 0, 0);
+        self.data.records.push(Record {
+            at: at.with_timezone(&Local),
+            provider: "pi".into(),
+            model: model.into(),
+            session: session.into(),
+            usage,
+        });
+    }
+
+    fn transcripts(&mut self, root: &Path, source: Source) {
+        let claude = source == Source::Claude;
         let mut files = Vec::new();
         gather(root, &mut files);
         files.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-        for (modified, path, len) in files {
-            let entry = &cache["files"][path.to_string_lossy().as_ref()];
-            let complete = entry["s"].as_u64() == Some(len);
-            if complete && (claude || self.data.limits.is_some()) {
-                continue;
-            }
+        for (modified, path) in files {
             if DateTime::<Local>::from(modified) < Local::now() - chrono::Duration::days(91) {
                 continue;
             }
@@ -409,7 +377,6 @@ impl Reader {
             let mut model = String::from("Unknown");
             let mut ledger = false;
             let mut previous = Value::Null;
-            let mut offset = 0;
             let mut line = String::new();
             let mut lines = BufReader::new(file);
             loop {
@@ -420,12 +387,10 @@ impl Reader {
                 if n == 0 {
                     break;
                 }
-                // A partial final line may have been completed since T3 last scanned.
-                offset += n as u64;
-                let cached = offset <= number(&entry["s"]);
                 if ![
                     "\"token_count\"",
                     "\"token_usage_record\"",
+                    "\"session\"",
                     "\"session_meta\"",
                     "\"turn_context\"",
                     "\"usage\"",
@@ -440,6 +405,16 @@ impl Reader {
                 };
                 let p = &v["payload"];
                 let kind = v["type"].as_str().unwrap_or_default();
+                if source == Source::Pi {
+                    if kind == "session" {
+                        if let Some(id) = v["id"].as_str() {
+                            session = id.into();
+                        }
+                    } else if kind == "message" {
+                        self.pi_message(&v, &session);
+                    }
+                    continue;
+                }
                 if kind == "session_meta" {
                     if let Some(id) = p["id"].as_str() {
                         session = id.into();
@@ -470,7 +445,7 @@ impl Reader {
                     if let Some(id) = v["sessionId"].as_str() {
                         session = id.into();
                     }
-                    if cached || model == "<synthetic>" {
+                    if model == "<synthetic>" {
                         continue;
                     }
                     if let Some(id) = msg["id"].as_str()
@@ -481,9 +456,6 @@ impl Reader {
                     &msg["usage"]
                 } else if kind == "token_usage_record" {
                     ledger = true;
-                    if cached {
-                        continue;
-                    }
                     if let Some(m) = p["model"].as_str() {
                         model = m.into();
                     }
@@ -500,21 +472,12 @@ impl Reader {
                     }
                     &p["usage"]
                 } else if kind == "event_msg" && p["type"] == "token_count" {
-                    let limits = &p["rate_limits"];
-                    if limits["primary"].is_object()
-                        && limits["limit_id"].as_str().unwrap_or("codex") == "codex"
-                        && self.data.limits.as_ref().is_none_or(|(t, _)| *t < at)
-                    {
-                        self.data.limits = Some((at, limits.clone()));
-                    }
+                    self.data.record_codex_limits(at, &p["rate_limits"]);
                     let total = &p["info"]["total_token_usage"];
                     if ledger || (!total.is_null() && total == &previous) {
                         continue;
                     }
                     previous = total.clone();
-                    if cached {
-                        continue;
-                    }
                     &p["info"]["last_token_usage"]
                 } else {
                     continue;
@@ -572,7 +535,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn cursor_variant_preserves_reported_cost_and_splits_categories() {
+    fn model_aliases_require_consistent_rates() {
         let mut reader = Reader {
             rates: json!({
                 "vendor/model":{"input_cost_per_token":2.0,"output_cost_per_token":3.0,"cache_read_input_token_cost":1.0},
@@ -583,11 +546,7 @@ mod tests {
         };
         reader.index_rates();
         assert!(reader.rate("ambiguous").is_null());
-        reader.cached(&json!({"strings":["cursor-model-high-fast","session"],"accounts":{"local":{"records":[[1000,0,1,1,1,0,1,3.0,"call"]]}}}),true);
-        let usage = &reader.data.records[0].usage;
-        assert_eq!(usage.cost, 3.);
-        assert_eq!(usage.categories, [1., 0.5, 0., 1.5, 0.]);
-        assert_eq!(usage.savings, 1.);
+        assert_eq!(reader.rate("model")["input_cost_per_token"], 2.);
     }
 
     #[test]
@@ -640,19 +599,24 @@ mod tests {
     }
 
     #[test]
-    fn cached_tail_and_cursor_have_distinct_cost_layouts() {
-        let mut r = Reader::default();
-        let row = json!([1000, 0, 0, 1, 2, 3, 4, 2, "id", 1.25, 0]);
-        r.cached(&json!({"models":["model"],"sessions":["s"],"files":{"a":{"p":"pi","r":[row],"t":[row]}}}),false);
-        r.cached(&json!({"strings":["model","s"],"accounts":{"a":{"records":[[2000,0,1,1,2,3,4,0.35,"cursor-id"]]}}}),true);
-        assert_eq!(r.data.records.len(), 2);
-        assert_eq!(r.data.records[0].usage.cost, 1.25);
-        assert_eq!(r.data.records[1].usage.cost, 0.35);
-        assert_eq!(r.data.records[1].usage.reasoning, 0);
+    fn pi_reads_assistant_usage_and_reported_cost() {
+        let dir = std::env::temp_dir().join(format!("tokengauge-pi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let row = json!({"type":"message","timestamp":Local::now(),"message":{"role":"assistant","responseId":"r","model":"m","usage":{"input":1,"cacheRead":2,"cacheWrite":3,"output":4,"cost":{"total":0.25}}}});
+        let header = json!({"type":"session","id":"pi-session"});
+        fs::write(dir.join("test.jsonl"), format!("{header}\n{row}\n{row}\n")).unwrap();
+        let mut reader = Reader::default();
+        reader.transcripts(&dir, Source::Pi);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(reader.data.records.len(), 1);
+        let record = &reader.data.records[0];
+        assert_eq!(record.session, "pi-session");
+        assert_eq!(record.usage.tokens(), 10);
+        assert_eq!(record.usage.cost, 0.25);
     }
 
     #[test]
-    fn only_new_ledger_rows_extend_cached_sessions() {
+    fn reads_full_codex_ledger_once_and_keeps_limits() {
         let dir = std::env::temp_dir().join(format!("tokengauge-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("test.jsonl");
@@ -671,15 +635,29 @@ mod tests {
         )
         .unwrap();
         let mut reader = Reader::default();
-        reader.transcripts(
-            &dir,
-            &json!({"files":{(file.to_string_lossy()):{"s":first.len()}}}),
-            false,
-        );
+        reader.transcripts(&dir, Source::Codex);
         fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
-        assert_eq!(reader.data.records.len(), 1);
+        assert_eq!(reader.data.records.len(), 2);
         assert_eq!(reader.data.records[0].usage.tokens(), 15);
-        assert_eq!(reader.data.limits.unwrap().1["primary"]["used_percent"], 32);
+        assert_eq!(reader.data.quotas["codex"].windows[0].used_percent, 32.);
     }
+}
+
+#[test]
+#[ignore = "requires a signed-in Cursor CLI and network access"]
+fn live_cursor_check() {
+    let data = load();
+    eprintln!(
+        "Quota providers {:?}, Cursor windows {}, Cursor records {}, warnings {:?}",
+        data.quotas.keys(),
+        data.quotas.get("cursor").map_or(0, |q| q.windows.len()),
+        data.records
+            .iter()
+            .filter(|r| r.provider == "cursor")
+            .count(),
+        data.warnings
+    );
+    assert!(data.quotas.contains_key("cursor"));
+    assert!(!data.warnings.iter().any(|s| s.contains("Cursor")));
 }

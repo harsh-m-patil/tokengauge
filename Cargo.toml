@@ -11,6 +11,9 @@ serde_json = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "9df3a862e74dde8a28dbb5eb638a07664e41a6db" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 prost = "0.14.6"
+ureq = { version = "3", features = ["json"] }
+tempfile = "3"
+wait-timeout = "0.2"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "9df3a862e74dde8a28dbb5eb638a07664e41a6db" }
