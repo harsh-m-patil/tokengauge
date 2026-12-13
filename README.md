@@ -4,6 +4,8 @@
 
 A local Rust dashboard built with [Rune](https://github.com/anomalyco/rune). It adapts the [T3 Code Usage page](https://github.com/pingdotgg/t3code/tree/a57c2c9ca5bea8d758b2678ce53fb117935a42c6/apps/web/src/components/usage) and its aggregation and pricing logic. See [T3’s MIT license](LICENSE-T3).
 
+![TokenGauge showing 30 days of sample usage by provider, model, token type, and cost](assets/dashboard.png)
+
 ## Run
 
 ```sh
