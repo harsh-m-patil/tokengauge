@@ -1,0 +1,18 @@
+[package]
+name = "tokengauge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rune = { git = "https://github.com/anomalyco/rune", rev = "9df3a862e74dde8a28dbb5eb638a07664e41a6db" }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "9df3a862e74dde8a28dbb5eb638a07664e41a6db" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "9df3a862e74dde8a28dbb5eb638a07664e41a6db" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "9df3a862e74dde8a28dbb5eb638a07664e41a6db" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "9df3a862e74dde8a28dbb5eb638a07664e41a6db" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "9df3a862e74dde8a28dbb5eb638a07664e41a6db" }
