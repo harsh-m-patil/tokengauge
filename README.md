@@ -62,4 +62,4 @@ Rune is pinned to a `dev` revision in [`Cargo.toml`](Cargo.toml). When bumping, 
 
 ## Attribution
 
-The dashboard and parts of the aggregation and pricing logic were adapted from the [T3 Code Usage page](https://github.com/pingdotgg/t3code/tree/a57c2c9ca5bea8d758b2678ce53fb117935a42c6/apps/web/src/components/usage) under the [MIT license](LICENSE-T3).
+The dashboard and parts of the aggregation and pricing logic were adapted from the [T3 Code Usage page](https://github.com/pingdotgg/t3code/tree/a57c2c9ca5bea8d758b2678ce53fb117935a42c6/apps/web/src/components/usage) under the [MIT license](https://github.com/pingdotgg/t3code/blob/main/LICENSE).

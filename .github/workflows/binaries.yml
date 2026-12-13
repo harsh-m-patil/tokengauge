@@ -40,7 +40,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           name="tokengauge-v$version-$PLATFORM"
           mkdir -p dist package
-          cp README.md LICENSE-T3 LICENSE-RUNE package/
+          cp README.md LICENSE package/
           case "$PLATFORM" in
             linux-*)
               cp target/release/tokengauge package/
