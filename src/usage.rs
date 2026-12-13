@@ -1,3 +1,5 @@
+mod databases;
+mod limits;
 use chrono::{DateTime, Local};
 use serde_json::Value;
 use std::{collections::HashSet, fs, path::Path};
@@ -130,6 +132,7 @@ impl Totals {
 
 #[derive(Default)]
 pub struct Data {
+    pub quotas: std::collections::BTreeMap<String, limits::Snapshot>,
     pub records: Vec<Record>,
     pub limits: Option<(DateTime<Local>, Value)>,
     pub warnings: Vec<String>,
@@ -140,6 +143,25 @@ struct Reader {
     data: Data,
     seen: HashSet<String>,
     rates: Value,
+    aliases: std::collections::HashMap<String, String>,
+}
+
+fn strip_effort(model: &str) -> &str {
+    match model.rsplit_once('-') {
+        Some((base, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")) => base,
+        _ => model,
+    }
+}
+
+fn cursor_rate_model(model: &str) -> String {
+    let name = model.strip_prefix("cursor-").unwrap_or(model);
+    let name = strip_effort(name.strip_suffix("-fast").unwrap_or(name));
+    let name = name.strip_suffix("-thinking").unwrap_or(name);
+    if name.starts_with("grok-") {
+        format!("xai/{name}")
+    } else {
+        name.to_string()
+    }
 }
 
 impl Reader {
@@ -178,9 +200,10 @@ impl Reader {
                 {
                     continue;
                 }
-                let rate_model = r[11]
-                    .as_u64()
-                    .and_then(|n| models[n as usize].as_str())
+                let cursor_model = cursor.then(|| cursor_rate_model(model));
+                let rate_model = cursor_model
+                    .as_deref()
+                    .or_else(|| r[11].as_u64().and_then(|n| models[n as usize].as_str()))
                     .unwrap_or(model);
                 let mut usage = Totals {
                     input: number(&r[3]),
@@ -191,8 +214,13 @@ impl Reader {
                     requests: number(&r[14]).max(1),
                     ..Default::default()
                 };
+                let rate = self.rate(rate_model);
                 usage.price(
-                    self.rate(rate_model),
+                    if rate.is_null() {
+                        self.rate(model)
+                    } else {
+                        rate
+                    },
                     r[reported].as_f64(),
                     speed,
                     number(&r[13]),
@@ -208,10 +236,62 @@ impl Reader {
         }
     }
 
+    fn index_rates(&mut self) {
+        // Prefer first-party prices. A bare alias is safe only if equally ranked suppliers agree.
+        let Some(table) = self.rates.as_object() else {
+            return;
+        };
+        let mut names = std::collections::HashMap::new();
+        for (key, rate) in table {
+            if !rate["input_cost_per_token"].is_number()
+                || !rate["output_cost_per_token"].is_number()
+            {
+                continue;
+            }
+            let Some((_, name)) = key.rsplit_once('/') else {
+                continue;
+            };
+            if table.contains_key(name) {
+                continue;
+            }
+            let direct = matches!(
+                key.split('/').next(),
+                Some("anthropic" | "deepseek" | "gemini" | "meta" | "mistral" | "openai" | "xai")
+            );
+            let (preferred, alias) = names.entry(name).or_insert((direct, Some(key)));
+            if direct && !*preferred {
+                *preferred = true;
+                *alias = Some(key);
+            } else if direct == *preferred
+                && let Some(other) = alias
+                && *other != key
+            {
+                let old = &table[other.as_str()];
+                if [rate, old].iter().any(|r| {
+                    r.as_object().is_some_and(|fields| {
+                        fields
+                            .keys()
+                            .any(|k| k.contains("cost") && k.contains("token") && rate[k] != old[k])
+                    })
+                }) {
+                    *alias = None;
+                }
+            }
+        }
+        self.aliases = names
+            .into_iter()
+            .filter_map(|(name, (_, key))| Some((name.to_owned(), key?.clone())))
+            .collect();
+    }
+
     fn rate(&self, model: &str) -> &Value {
+        let model = model.split('[').next().unwrap_or(model);
+        let bare = model.rsplit('/').next().unwrap_or(model);
         self.rates
             .get(model)
-            .unwrap_or_else(|| &self.rates[model.rsplit('/').next().unwrap_or(model)])
+            .or_else(|| self.rates.get(bare))
+            .or_else(|| self.rates.get(self.aliases.get(bare)?))
+            .unwrap_or(&Value::Null)
     }
 }
 
@@ -242,6 +322,7 @@ pub fn load() -> Data {
                 .push("Could not read the model price table.".into()),
         }
     }
+    reader.index_rates();
     let mut cache = Value::Null;
     for version in [18, 17] {
         let path = dir.join(format!("usage-scan-cache-v{version}.json"));
@@ -270,8 +351,12 @@ pub fn load() -> Data {
                 .push("Could not read Cursor usage.".into()),
         }
     }
+    reader.databases(&home, &dir);
     reader.transcripts(&codex.join("sessions"), &cache, false);
     reader.transcripts(&home.join(".claude/projects"), &cache, true);
+    if let Some(parent) = dir.parent() {
+        reader.data.load_limits(&parent.join("caches"));
+    }
     reader.data
 }
 
@@ -485,6 +570,25 @@ fn transcript_usage(u: &Value, claude: bool) -> Totals {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cursor_variant_preserves_reported_cost_and_splits_categories() {
+        let mut reader = Reader {
+            rates: json!({
+                "vendor/model":{"input_cost_per_token":2.0,"output_cost_per_token":3.0,"cache_read_input_token_cost":1.0},
+                "vendor/ambiguous":{"input_cost_per_token":1.0,"output_cost_per_token":1.0},
+                "other/ambiguous":{"input_cost_per_token":2.0,"output_cost_per_token":1.0}
+            }),
+            ..Default::default()
+        };
+        reader.index_rates();
+        assert!(reader.rate("ambiguous").is_null());
+        reader.cached(&json!({"strings":["cursor-model-high-fast","session"],"accounts":{"local":{"records":[[1000,0,1,1,1,0,1,3.0,"call"]]}}}),true);
+        let usage = &reader.data.records[0].usage;
+        assert_eq!(usage.cost, 3.);
+        assert_eq!(usage.categories, [1., 0.5, 0., 1.5, 0.]);
+        assert_eq!(usage.savings, 1.);
+    }
 
     #[test]
     fn provider_token_semantics() {
